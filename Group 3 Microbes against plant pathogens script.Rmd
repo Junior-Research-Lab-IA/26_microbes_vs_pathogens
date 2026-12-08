@@ -1,0 +1,845 @@
+---
+title: "ROS original analysis (group 3)"
+author: "De Riberolles Coline, Gabrielsson Henrik, Lambert Florian, Muela Charlotte"
+date: "2026-12-08"
+output:
+  html_document:
+    toc: true
+    number_sections: true
+params:
+  dossier: "~/Your data folder/..."
+  exclure_alertes: FALSE
+---
+
+<!--
+HOW TO USE
+- dossier: folder containing resultats_combines.csv.
+- FALSE = keep all images with measured signal.
+- TRUE = exclude images flagged "presque pas de champignon".
+- Figures are saved in the Figures subfolder.
+- Statistical tables are saved in the main project folder.
+- Click Knit to generate the HTML report.
+-->
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  fig.width = 9,
+  fig.height = 4.8,
+  dpi = 150
+)
+
+knitr::opts_knit$set(root.dir = params$dossier)
+
+dossier <- path.expand(params$dossier)
+
+if (!dir.exists(dossier)) {
+  stop("Folder not found. Please check the dossier path.")
+}
+
+fig_folder <- file.path(dossier, "Figures")
+
+if (!dir.exists(fig_folder)) {
+  dir.create(fig_folder)
+}
+```
+
+# Packages
+
+```{r packages}
+packages <- c(
+  "lme4",
+  "lmerTest",
+  "emmeans",
+  "dplyr",
+  "ggplot2"
+)
+
+missing <- packages[
+  !packages %in% installed.packages()[, "Package"]
+]
+
+if (length(missing) > 0) {
+  install.packages(missing)
+}
+
+invisible(
+  lapply(packages, library, character.only = TRUE)
+)
+
+emm_options(lmer.df = "satterthwaite")
+```
+
+# Data preparation
+
+The dataset contains the fluorescence measurements of fungal hyphae under the different bacterial treatments and at the three time points.
+
+```{r data}
+brut <- read.csv(
+  "resultats_combines.csv",
+  encoding = "UTF-8"
+)
+
+ordre <- c(
+  "P. fungorum",
+  "B. gladioli",
+  "B. plantarii",
+  "P. unamae",
+  "TER6",
+  "E. coli DH5",
+  "Guy11 seul"
+)
+
+# Remove duplicated image names
+doublons <- unique(brut$image[duplicated(brut$image)])
+
+d <- brut %>%
+  filter(
+    !image %in% doublons,
+    !is.na(signal_hyphes)
+  )
+
+if (params$exclure_alertes) {
+  d <- d %>%
+    filter(!grepl("ERREUR|presque pas", alerte))
+}
+
+# Prepare variables
+d <- d %>%
+  mutate(
+    bacterie = factor(bacterie, levels = ordre),
+    temps = factor(temps, levels = c("T1", "T2", "T3")),
+    plaque = interaction(bacterie, replicat, drop = TRUE),
+    lame = interaction(plaque, temps, drop = TRUE),
+    secteur_id = interaction(lame, secteur, drop = TRUE),
+    y = signal_hyphes * 100
+  )
+
+stopifnot(!anyNA(d$bacterie))
+
+# Data summary
+cat("\n========== DATA SUMMARY ==========\n")
+
+cat("Images in file:", nrow(brut), "\n")
+cat("Duplicated image names:", sum(brut$image %in% doublons), "\n")
+cat("Images without signal:", sum(is.na(brut$signal_hyphes)), "\n")
+cat("Images flagged 'presque pas':",
+    sum(grepl("presque pas", brut$alerte)), "\n")
+cat("Exclude flagged images:", params$exclure_alertes, "\n")
+cat("Images analysed:", nrow(d), "\n")
+
+cat("\nImages per bacterium and time point:\n")
+print(table(d$bacterie, d$temps))
+
+cat("\nPlates per bacterium and time point:\n")
+print(with(
+  distinct(d, bacterie, temps, plaque),
+  table(bacterie, temps)
+))
+```
+
+# Mixed model
+
+```{r model}
+cat("\n========== MIXED MODEL ==========\n")
+
+m <- lmer(
+  y ~ bacterie * temps +
+    (1 | plaque) +
+    (1 | lame) +
+    (1 | secteur_id),
+  data = d
+)
+
+cat("Singular fit:", isSingular(m), "\n\n")
+
+print(anova(m))
+```
+
+## Variance components
+
+```{r variance}
+cat("\n========== VARIANCE COMPONENTS ==========\n")
+
+v <- as.data.frame(VarCorr(m))
+
+noms_niveaux <- c(
+  secteur_id = "Sector (within plate x time)",
+  lame = "Plate x time point",
+  plaque = "Plate",
+  Residual = "Image (residual)"
+)
+
+variance_results <- data.frame(
+  level = noms_niveaux[v$grp],
+  variance_share_pct = round(
+    100 * v$vcov / sum(v$vcov), 1
+  ),
+  row.names = NULL
+)
+
+print(variance_results)
+```
+
+## Interaction test
+
+```{r interaction}
+cat("\n========== INTERACTION TEST ==========\n")
+
+m_add <- update(m, . ~ . - bacterie:temps)
+
+print(anova(m_add, m))
+```
+
+# Comparisons
+
+## Each bacterium versus Guy11 alone (Dunnett)
+
+```{r dunnett}
+cat("\n========== DUNNETT COMPARISONS ==========\n")
+
+dun <- as.data.frame(
+  summary(
+    contrast(
+      emmeans(m, ~ bacterie | temps),
+      "trt.vs.ctrl",
+      ref = "Guy11 seul"
+    ),
+    infer = TRUE
+  )
+)
+
+dun$bacterie <- factor(
+  sub(" - Guy11 seul", "", dun$contrast),
+  levels = ordre
+)
+
+dun$stars <- with(
+  dun,
+  ifelse(
+    p.value < 0.001, "***",
+    ifelse(
+      p.value < 0.01, "**",
+      ifelse(p.value < 0.05, "*", "ns")
+    )
+  )
+)
+
+write.csv(
+  dun,
+  "comparisons_vs_Guy11_alone.csv",
+  row.names = FALSE
+)
+
+print(
+  dun[, c(
+    "temps", "contrast", "estimate",
+    "lower.CL", "upper.CL", "p.value", "stars"
+  )]
+)
+```
+
+## All pairwise comparisons (Tukey)
+
+```{r tukey}
+cat("\n========== TUKEY COMPARISONS ==========\n")
+
+tuk <- as.data.frame(
+  summary(
+    pairs(
+      emmeans(m, ~ bacterie | temps),
+      adjust = "tukey"
+    ),
+    infer = TRUE
+  )
+)
+
+write.csv(
+  tuk,
+  "comparisons_all_pairs.csv",
+  row.names = FALSE
+)
+
+cat("\nSignificant Tukey comparisons:\n")
+
+print(
+  tuk[tuk$p.value < 0.05,
+      c("temps", "contrast", "estimate",
+        "lower.CL", "upper.CL", "p.value")]
+)
+```
+
+## Save and print significant results
+
+### Dunnett comparisons
+
+Each bacterium compared with Guy11 alone.
+
+```{r significant-dunnett}
+significant_dunnett <- dun %>%
+  filter(p.value < 0.05) %>%
+  select(
+    temps,
+    contrast,
+    estimate,
+    lower.CL,
+    upper.CL,
+    p.value,
+    stars
+  )
+
+cat("\nSignificant Dunnett comparisons (p < 0.05):\n")
+print(significant_dunnett)
+
+write.csv(
+  significant_dunnett,
+  "significant_Dunnett_results.csv",
+  row.names = FALSE
+)
+```
+
+### Tukey comparisons
+
+All pairwise comparisons between bacterial treatments.
+
+```{r significant-tukey}
+significant_tukey <- tuk %>%
+  filter(p.value < 0.05) %>%
+  select(
+    temps,
+    contrast,
+    estimate,
+    lower.CL,
+    upper.CL,
+    p.value
+  )
+
+cat("\nSignificant Tukey comparisons (p < 0.05):\n")
+print(significant_tukey)
+
+write.csv(
+  significant_tukey,
+  "significant_Tukey_results.csv",
+  row.names = FALSE
+)
+```
+
+# Figure settings
+
+```{r figure-settings}
+couleurs <- c(
+  "Guy11 seul" = "#999999",
+  "E. coli DH5" = "#000000",
+  "TER6" = "#E69F00",
+  "B. gladioli" = "#56B4E9",
+  "B. plantarii" = "#0072B2",
+  "P. fungorum" = "#009E73",
+  "P. unamae" = "#CC79A7"
+)
+
+etiquettes <- c(
+  "P. fungorum"  = "B1",
+  "B. gladioli"  = "B2",
+  "B. plantarii" = "B3",
+  "P. unamae"    = "B4",
+  "TER6"         = "B5",
+  "E. coli DH5"  = "B6",
+  "Guy11 seul"   = "FA"
+)
+
+etiquettes_fig2 <- c(
+  "P. fungorum"  = "B1",
+  "B. gladioli"  = "B2",
+  "B. plantarii" = "B3",
+  "P. unamae"    = "B4",
+  "TER6"         = "B5",
+  "E. coli DH5"  = "B6",
+  "Guy11 seul"   = "FA"
+)
+
+noms_temps <- c(
+  T1 = "T1 (day 4)",
+  T2 = "T2 (day 8)",
+  T3 = "T3 (day 12)"
+)
+
+axe_y <- expression(
+  atop(
+    "Hyphal ROS signal",
+    "(CM-H"[2] * "DCFDA, background-subtracted, a.u. x 100)"
+  )
+)
+
+theme_ros <- theme_classic(base_size = 9) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text(hjust = 0, size = 10),
+    axis.text = element_text(colour = "black"),
+    plot.caption = element_text(
+      hjust = 0,
+      size = 7,
+      colour = "grey30"
+    )
+  )
+```
+
+# Figure 1: Boxplots
+
+All images, grouped by bacterium and time point.
+
+```{r fig1, fig.height=5}
+cat("\nCreating Figure 1...\n")
+
+rng <- diff(range(d$y))
+
+n_img <- d %>%
+  count(bacterie, temps) %>%
+  mutate(y = min(d$y) - 0.06 * rng)
+
+pos <- d %>%
+  group_by(bacterie, temps) %>%
+  summarise(
+    y = max(y) + 0.05 * rng,
+    .groups = "drop"
+  )
+
+sig <- merge(
+  dun[, c("bacterie", "temps", "stars")],
+  pos
+)
+
+set.seed(1)
+
+g1 <- ggplot(d, aes(bacterie, y)) +
+  geom_hline(
+    yintercept = 0,
+    linetype = "dashed",
+    colour = "grey60",
+    linewidth = 0.3
+  ) +
+  geom_boxplot(
+    aes(fill = bacterie),
+    alpha = 0.45,
+    outlier.shape = NA,
+    width = 0.6,
+    linewidth = 0.3
+  ) +
+  geom_jitter(
+    aes(colour = bacterie),
+    width = 0.15,
+    height = 0,
+    size = 0.9,
+    alpha = 0.7,
+    stroke = 0
+  ) +
+  geom_text(
+    data = n_img,
+    aes(label = n),
+    size = 2.3,
+    colour = "grey35",
+    vjust = 1
+  ) +
+  geom_text(
+    data = subset(sig, stars != "ns"),
+    aes(label = stars),
+    size = 4,
+    fontface = "bold"
+  ) +
+  geom_text(
+    data = subset(sig, stars == "ns"),
+    aes(label = stars),
+    size = 2.4,
+    colour = "grey50",
+    vjust = -0.3
+  ) +
+  facet_wrap(
+    ~ temps,
+    labeller = labeller(temps = noms_temps)
+  ) +
+  scale_fill_manual(
+    values = couleurs,
+    guide = "none"
+  ) +
+  scale_colour_manual(
+    values = couleurs,
+    guide = "none"
+  ) +
+  scale_x_discrete(
+    labels = etiquettes
+  ) +
+  scale_y_continuous(
+    limits = c(0, NA),
+    expand = expansion(mult = c(0, 0.06))
+  ) +
+  labs(
+    x = NULL,
+    y = axe_y,
+    caption = paste(
+      "Numbers at the bottom: images per box. Stars: vs Guy11 alone,",
+      "linear mixed model, Dunnett-adjusted",
+      "(* p < 0.05, ** p < 0.01, *** p < 0.001; ns = not significant)."
+    )
+  ) +
+  theme_ros +
+  theme(
+    axis.text.x = element_text(
+      angle = 50,
+      hjust = 1,
+      size = 7.5
+    ),
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.5
+    ),
+    panel.spacing = unit(0.3, "cm")
+  )
+
+print(g1)
+
+ggsave(
+  file.path(fig_folder, "fig1_boxplots_all_images.png"),
+  plot = g1,
+  width = 9,
+  height = 5,
+  dpi = 300
+)
+```
+
+# Figure 2: Time course
+
+Change in hyphal ROS signal over time for each bacterium compared with Guy11 alone.
+
+```{r fig2, fig.height=5.5}
+cat("\nCreating Figure 2...\n")
+
+em <- as.data.frame(
+  emmeans(m, ~ bacterie * temps)
+)
+
+lab_f <- function(b) {
+  unname(etiquettes_fig2[as.character(b)])
+}
+
+ref <- em %>%
+  filter(bacterie == "Guy11 seul") %>%
+  select(-bacterie)
+
+emb <- em %>%
+  filter(bacterie != "Guy11 seul") %>%
+  mutate(lab = lab_f(bacterie))
+
+pm <- d %>%
+  filter(bacterie != "Guy11 seul") %>%
+  group_by(bacterie, temps, plaque) %>%
+  summarise(
+    y = mean(y),
+    .groups = "drop"
+  ) %>%
+  mutate(lab = lab_f(bacterie))
+
+haut <- max(c(emb$upper.CL, pm$y))
+
+sig2 <- dun %>%
+  filter(stars != "ns") %>%
+  select(bacterie, temps, stars) %>%
+  mutate(lab = lab_f(bacterie)) %>%
+  left_join(
+    emb[, c("bacterie", "temps", "upper.CL")],
+    by = c("bacterie", "temps")
+  ) %>%
+  left_join(
+    pm %>%
+      group_by(bacterie, temps) %>%
+      summarise(
+        mx = max(y),
+        .groups = "drop"
+      ),
+    by = c("bacterie", "temps")
+  ) %>%
+  mutate(
+    y = pmax(upper.CL, mx) + 0.04 * haut
+  )
+
+g2 <- ggplot(emb, aes(temps, emmean, group = 1)) +
+  geom_ribbon(
+    data = ref,
+    aes(
+      temps,
+      ymin = lower.CL,
+      ymax = upper.CL,
+      group = 1
+    ),
+    inherit.aes = FALSE,
+    fill = "grey88"
+  ) +
+  geom_line(
+    data = ref,
+    aes(temps, emmean, group = 1),
+    inherit.aes = FALSE,
+    colour = "grey45",
+    linetype = "dashed"
+  ) +
+  geom_point(
+    data = pm,
+    aes(temps, y, colour = bacterie),
+    inherit.aes = FALSE,
+    position = position_jitter(
+      width = 0.08,
+      height = 0,
+      seed = 1
+    ),
+    size = 1.3,
+    alpha = 0.5
+  ) +
+  geom_line(
+    aes(colour = bacterie),
+    linewidth = 0.6
+  ) +
+  geom_pointrange(
+    aes(
+      ymin = lower.CL,
+      ymax = upper.CL,
+      colour = bacterie
+    ),
+    size = 0.35
+  ) +
+  geom_text(
+    data = sig2,
+    aes(temps, y, label = stars),
+    inherit.aes = FALSE,
+    size = 4,
+    fontface = "bold"
+  ) +
+  facet_wrap(
+    ~ lab,
+    nrow = 2
+  ) +
+  scale_colour_manual(
+    values = couleurs,
+    guide = "none"
+  ) +
+  scale_x_discrete(
+    labels = noms_temps
+  ) +
+  labs(
+    x = NULL,
+    y = axe_y,
+    caption = paste(
+      "Grey: Guy11 alone (model mean and 95% CI).",
+      "Stars: vs Guy11 alone at the same time point (Dunnett)."
+    )
+  ) +
+  theme_ros
+
+print(g2)
+
+ggsave(
+  file.path(fig_folder, "fig2_time_course_vs_Guy11_alone.png"),
+  plot = g2,
+  width = 9,
+  height = 5.5,
+  dpi = 300
+)
+```
+
+# Figure 3: Effect sizes
+
+Differences in hyphal ROS signal compared with Guy11 alone, with 95% confidence intervals.
+
+```{r fig3, fig.height=4}
+cat("\nCreating Figure 3...\n")
+
+g3 <- ggplot(
+  dun,
+  aes(estimate, bacterie, colour = p.value < 0.05)
+) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    colour = "grey50"
+  ) +
+  geom_pointrange(
+    aes(
+      xmin = lower.CL,
+      xmax = upper.CL
+    ),
+    size = 0.35
+  ) +
+  facet_wrap(
+    ~ temps,
+    labeller = labeller(temps = noms_temps)
+  ) +
+  scale_y_discrete(
+    limits = rev(ordre[-1]),
+    labels = function(x) parse(text = etiquettes[x])
+  ) +
+  scale_colour_manual(
+    values = c(
+      `FALSE` = "grey50",
+      `TRUE` = "firebrick"
+    ),
+    labels = c(
+      `FALSE` = "No",
+      `TRUE` = "Yes"
+    ),
+    name = "Significant\n(p < 0.05)"
+  ) +
+  labs(
+    x = paste(
+      "Difference in hyphal ROS signal vs Guy11 alone",
+      "(a.u. x 100, 95% CI)"
+    ),
+    y = NULL
+  ) +
+  theme_ros
+
+print(g3)
+
+ggsave(
+  file.path(fig_folder, "fig3_differences_vs_Guy11_alone.png"),
+  plot = g3,
+  width = 9,
+  height = 4,
+  dpi = 300
+)
+```
+
+# Model diagnostics
+
+```{r diagnostics, fig.height=4}
+cat("\n========== MODEL CHECKS ==========\n")
+
+d$residual <- residuals(m, scaled = TRUE)
+
+par(mfrow = c(1, 2))
+
+plot(
+  fitted(m),
+  d$residual,
+  xlab = "Fitted values",
+  ylab = "Standardized residuals",
+  pch = 16,
+  cex = 0.5,
+  col = "grey30"
+)
+
+abline(
+  h = c(-3, 0, 3),
+  lty = 2
+)
+
+qqnorm(
+  d$residual,
+  pch = 16,
+  cex = 0.5
+)
+
+qqline(d$residual)
+
+par(mfrow = c(1, 1))
+```
+
+# Image outliers
+
+Images with standardized residuals greater than 3 in absolute value are exported for visual inspection.
+
+```{r image-outliers}
+cat("\n========== IMAGE OUTLIERS ==========\n")
+
+a_verifier <- d[
+  abs(d$residual) > 3,
+  c(
+    "image",
+    "bacterie",
+    "temps",
+    "classe_auto",
+    "alerte",
+    "residual"
+  )
+]
+
+write.csv(
+  a_verifier,
+  "images_to_check.csv",
+  row.names = FALSE
+)
+
+print(
+  a_verifier[
+    order(-abs(a_verifier$residual)),
+  ]
+)
+```
+
+# Sector and plate outliers
+
+Random effects with absolute standardized deviations greater than 2.5 are exported for inspection.
+
+```{r sector-plate-outliers}
+cat("\n========== SECTOR / PLATE OUTLIERS ==========\n")
+
+r <- ranef(m)
+
+ext <- function(x, niveau) {
+  data.frame(
+    level = niveau,
+    unit = rownames(x),
+    effect = round(x[, 1], 3),
+    z = round(x[, 1] / sd(x[, 1]), 2)
+  )
+}
+
+ext_all <- rbind(
+  ext(r$secteur_id, "sector"),
+  ext(r$lame, "plate x time"),
+  ext(r$plaque, "plate")
+)
+
+ext_all <- ext_all[abs(ext_all$z) > 2.5, ]
+
+write.csv(
+  ext_all,
+  "sectors_plates_to_check.csv",
+  row.names = FALSE
+)
+
+print(ext_all)
+```
+
+# Analysis completed
+
+```{r finished}
+cat("\n====================================\n")
+cat("ANALYSIS COMPLETED SUCCESSFULLY\n")
+cat("====================================\n")
+
+cat("\nResults saved in:\n", getwd(), "\n")
+
+cat("\nGenerated figures:\n")
+cat("- fig1_boxplots_all_images.png\n")
+cat("- fig2_time_course_vs_Guy11_alone.png\n")
+cat("- fig3_differences_vs_Guy11_alone.png\n")
+
+cat("\nGenerated statistical tables:\n")
+cat("- comparisons_vs_Guy11_alone.csv\n")
+cat("- comparisons_all_pairs.csv\n")
+cat("- significant_Dunnett_results.csv\n")
+cat("- significant_Tukey_results.csv\n")
+cat("- images_to_check.csv\n")
+cat("- sectors_plates_to_check.csv\n")
+
+cat("\nR session information:\n")
+print(sessionInfo())
+
+cat("\nFigures saved in:", fig_folder, "\n")
+
+print(list.files(
+  fig_folder,
+  pattern = "\\.png$",
+  full.names = TRUE
+))
+```
+
